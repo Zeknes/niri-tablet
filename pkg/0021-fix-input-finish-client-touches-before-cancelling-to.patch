@@ -1,0 +1,205 @@
+From 0cb024536ea57648e490a616010c7423bdf58531 Mon Sep 17 00:00:00 2001
+From: Zek <zek@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 18:13:01 +0800
+Subject: [PATCH] fix(input): finish client touches before cancelling touch
+ streams
+
+Account for Smithay implicit TouchDownGrab when sending synthetic lifts. Share the cleanup between action dispatch, hardware cancel, device removal and gesture handoff; flush before edge actions can cancel the pending client focus.
+---
+ src/input/mod.rs | 132 ++++++++++++++++++-----------------------------
+ 1 file changed, 50 insertions(+), 82 deletions(-)
+
+diff --git a/src/input/mod.rs b/src/input/mod.rs
+index 599ed70..f512651 100644
+--- a/src/input/mod.rs
++++ b/src/input/mod.rs
+@@ -17,7 +17,7 @@ use smithay::backend::input::{
+     InputEvent, KeyState, KeyboardKeyEvent, Keycode, MouseButton, PointerAxisEvent,
+     PointerButtonEvent, PointerMotionEvent, ProximityState, Switch, SwitchState, SwitchToggleEvent,
+     TabletToolButtonEvent, TabletToolEvent, TabletToolProximityEvent, TabletToolTipEvent,
+-    TabletToolTipState, TouchEvent,
++    TabletToolTipState, TouchEvent, TouchSlot,
+ };
+ use smithay::backend::libinput::LibinputInputBackend;
+ use smithay::input::dnd::DnDGrab;
+@@ -285,25 +285,9 @@ impl State {
+             // the client sees with synthetic lifts, drop any grabs, and
+             // reset the trackers. Must run before the seat touch removal
+             // below, which destroys the handle.
++            let time = get_monotonic_time().as_millis() as u32;
++            self.end_client_touches(time, None);
+             if let Some(handle) = self.niri.seat.get_touch() {
+-                // While one of our grabs is active nothing is client-visible;
+-                // handle.cancel() below releases the grab instead (same
+-                // reasoning as on_touch_cancel).
+-                if !handle.is_grabbed() {
+-                    let time = get_monotonic_time().as_millis() as u32;
+-                    for slot in self.niri.touch_swipe_tracker.slots().collect::<Vec<_>>() {
+-                        let serial = SERIAL_COUNTER.next_serial();
+-                        handle.up(
+-                            self,
+-                            &UpEvent {
+-                                slot,
+-                                serial,
+-                                time,
+-                            },
+-                        );
+-                    }
+-                    handle.frame(self);
+-                }
+                 handle.cancel(self);
+             }
+             self.niri.touch_swipe_tracker.reset();
+@@ -699,11 +683,46 @@ impl State {
+         }
+     }
+ 
++    /// Finish client-visible touches before cancelling grabs or taking ownership.
++    ///
++    /// Smithay's implicit TouchDownGrab still delivers to the client, unlike our
++    /// compositor grabs. Its cancel path skips slots whose events have already
++    /// been frame-flushed, so use balanced lifts and a frame for those touches.
++    fn end_client_touches(&mut self, time: u32, exclude_slot: Option<TouchSlot>) {
++        let Some(handle) = self.niri.seat.get_touch() else {
++            return;
++        };
++        let client_delivery = !handle.is_grabbed()
++            || handle
++                .with_grab(|_, grab| grab.as_any().is::<TouchDownGrab<State>>())
++                .unwrap_or(false);
++        if !client_delivery {
++            return;
++        }
++        let slots: Vec<_> = self
++            .niri
++            .touch_swipe_tracker
++            .slots()
++            .filter(|slot| Some(*slot) != exclude_slot)
++            .collect();
++        if slots.is_empty() {
++            return;
++        }
++        handle.unset_grab(self);
++        for slot in slots {
++            let serial = SERIAL_COUNTER.next_serial();
++            handle.up(self, &UpEvent { slot, serial, time });
++        }
++        handle.frame(self);
++    }
++
+     pub fn do_action(&mut self, action: Action, allow_when_locked: bool) {
+         if self.niri.is_locked() && !(allow_when_locked || allowed_when_locked(&action)) {
+             return;
+         }
+ 
++        let time = get_monotonic_time().as_millis() as u32;
++        self.end_client_touches(time, None);
+         if let Some(touch) = self.niri.seat.get_touch() {
+             touch.cancel(self);
+         }
+@@ -4179,29 +4198,9 @@ impl State {
+                     "gesture-debug: gesture owns the touch stream (client touches cancelled)"
+                 );
+             }
+-            // Drop the implicit grab if any: the synthetic lifts below end
+-            // the touches the client already saw, and suspension takes over
+-            // delivery from here.
+-            handle.unset_grab(self);
++            // The new slot has not been delivered to the client yet.
++            self.end_client_touches(evt.time_msec(), Some(slot));
+             self.niri.touch_input_suspended = true;
+-            // End the touches the client already sees (the first fingers
+-            // that landed) with synthetic lift events — a clean, universal
+-            // end for in-progress app gestures such as pinch-zoom and text
+-            // selection. TouchHandle::cancel() cannot be used here: smithay
+-            // skips slots whose events were already frame-flushed, so it
+-            // would send nothing.
+-            for tracked_slot in self.niri.touch_swipe_tracker.slots().collect::<Vec<_>>() {
+-                let serial = SERIAL_COUNTER.next_serial();
+-                handle.up(
+-                    self,
+-                    &UpEvent {
+-                        slot: tracked_slot,
+-                        serial,
+-                        time: evt.time_msec(),
+-                    },
+-                );
+-            }
+-            handle.frame(self);
+             self.niri.touch_edge_swipe_tracker.reset();
+         }
+ 
+@@ -4719,28 +4718,16 @@ impl State {
+                             );
+                         }
+ 
++                        // Finish client delivery even if the action is disallowed
++                        // while locked: the swallow grab below still owns the stroke.
++                        self.end_client_touches(evt.time_msec(), None);
++
+                         // do_action() cancels active touches, releasing any grabs;
+                         // run it before installing the swallow grab below.
+                         self.do_action(action, false);
+ 
+-                        // Swallow the rest of this gesture so surfaces under the finger
+-                        // don't receive a stray drag. End the touch the client has
+-                        // already seen with a synthetic lift first — the grab will
+-                        // swallow the real one (TouchHandle::cancel is unreliable,
+-                        // see the gesture-ownership handling in on_touch_down). The
+-                        // lift needs its frame now too: the grab swallows every
+-                        // later one, so the client would never process it.
+-                        let up_serial = SERIAL_COUNTER.next_serial();
+-                        handle.up(
+-                            self,
+-                            &UpEvent {
+-                                slot,
+-                                serial: up_serial,
+-                                time: evt.time_msec(),
+-                            },
+-                        );
+-                        handle.frame(self);
+-
++                        // do_action() has already lifted and frame-flushed all
++                        // client-visible touches. Swallow the rest of this stroke.
+                         let start_data = TouchGrabStartData {
+                             focus: None,
+                             slot,
+@@ -4822,31 +4809,12 @@ impl State {
+             return;
+         };
+ 
+-        // TouchHandle::cancel() cannot be used to end the touches the client
+-        // already sees: smithay skips slots whose events were frame-flushed
+-        // (all of them, after any frame), so it would send nothing and the
+-        // touches would stay stuck in the client — and after a hardware
+-        // cancel no lifts will ever come for them. End them with synthetic
+-        // lifts instead. (While one of our grabs is active nothing is
+-        // client-visible; the handle.cancel() below releases the grab.)
+-        if !handle.is_grabbed() {
+-            let time = get_monotonic_time().as_millis() as u32;
+-            for slot in self.niri.touch_swipe_tracker.slots().collect::<Vec<_>>() {
+-                let serial = SERIAL_COUNTER.next_serial();
+-                handle.up(
+-                    self,
+-                    &UpEvent {
+-                        slot,
+-                        serial,
+-                        time,
+-                    },
+-                );
+-            }
+-            handle.frame(self);
+-        }
++        let time = get_monotonic_time().as_millis() as u32;
++        self.end_client_touches(time, None);
+ 
+-        // Reset the pre-grab tracker so stale state doesn't carry over.
++        // Reset the pre-grab trackers so stale state doesn't carry over.
+         self.niri.touch_swipe_tracker.reset();
++        self.niri.touch_edge_swipe_tracker.reset();
+         self.niri.touch_input_suspended = false;
+         if self.niri.config.borrow().gestures.show_touch_points != ShowTouchPoints::Off
+             && !self.niri.touch_points.is_empty()
+-- 
+2.56.1
+
